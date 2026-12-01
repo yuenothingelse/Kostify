@@ -11,6 +11,8 @@ Proyek Object Oriented Programming
 
 </div>
 
+---
+
 <div align="center">
   <img src="screenshots/splashscreen.png" alt="Kostify splashscreen" width="48%">
   <img src="screenshots/dashboard.png" alt="Kostify Dashboard" width="48%">
@@ -295,6 +297,8 @@ GitHub: [@yuenothingelse](https://github.com/yuenothingelse)
 ## Lisensi
 
 Lihat berkas [LICENSE](LICENSE) untuk informasi lisensi proyek.
+
+---
 
 ---
 
