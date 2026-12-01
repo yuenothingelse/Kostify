@@ -7,13 +7,17 @@ import com.kostify.dao.PenghuniDAO;
 import com.kostify.dao.PengelolaDAO;
 import com.kostify.model.Kamar;
 import com.kostify.model.Pembayaran;
+import com.kostify.model.PembayaranDetail;
 import com.kostify.model.Penghuni;
 import com.kostify.model.Pengelola;
 
+import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -71,10 +75,11 @@ public class KostService {
         int jumlahTunggakan = 0;
 
         for (Pembayaran pay : semuaPembayaran) {
-            if ("Lunas".equalsIgnoreCase(pay.getStatus())) {
-                totalPendapatan = totalPendapatan.add(pay.getNominal());
-            } else {
-                totalTunggakan = totalTunggakan.add(pay.getNominal());
+            // Pendapatan = seluruh uang yang benar-benar sudah diterima (termasuk cicilan/termin sebagian)
+            totalPendapatan = totalPendapatan.add(pay.getTotalTerbayar());
+            if (!"Lunas".equalsIgnoreCase(pay.getStatus())) {
+                // Tunggakan = sisa tagihan yang belum dibayar
+                totalTunggakan = totalTunggakan.add(pay.getSisa());
                 jumlahTunggakan++;
             }
         }
@@ -304,17 +309,202 @@ public class KostService {
     // --- PEMBAYARAN ---
     public List<Pembayaran> getDaftarPembayaran(String status, String keyword) throws SQLException {
         tagihanService.sinkronkanTagihanPeriodeBerjalan();
-        return pembayaranDAO.tampilkan(status, keyword);
+        List<Pembayaran> list = pembayaranDAO.tampilkan(status, keyword);
+        pembayaranDAO.isiRiwayat(list);
+        return list;
     }
 
+    /**
+     * Cara lama: melunasi sisa tagihan sekaligus tanpa bukti. Tetap dipertahankan agar API lama
+     * tetap berfungsi; UI baru memakai {@link #catatPembayaran}.
+     */
     public Pembayaran bayarTagihan(int idPembayaran, LocalDate tanggalBayar) throws SQLException {
-        Pembayaran pay = pembayaranDAO.findById(idPembayaran);
-        if (pay == null) {
-            throw new IllegalArgumentException("Data pembayaran tidak ditemukan.");
+        LocalDate tgl = tanggalBayar != null ? tanggalBayar : LocalDate.now();
+        try (Connection conn = DatabaseConfig.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                Pembayaran pay = pembayaranDAO.findByIdForUpdate(conn, idPembayaran);
+                if (pay == null) {
+                    throw new IllegalArgumentException("Data pembayaran tidak ditemukan.");
+                }
+                BigDecimal sisa = pay.getSisa();
+                if (sisa.signum() > 0) {
+                    PembayaranDetail d = new PembayaranDetail();
+                    d.setIdPembayaran(idPembayaran);
+                    d.setTanggalBayar(tgl);
+                    d.setNominal(sisa);
+                    d.setCatatan("Pelunasan langsung (tanpa bukti)");
+                    pembayaranDAO.tambahDetail(conn, d);
+                }
+                String metode = pay.getMetode() != null ? pay.getMetode() : "Lunas";
+                pembayaranDAO.updateStatusPembayaran(conn, idPembayaran, metode, "Lunas", tgl);
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                if (e instanceof SQLException sqle) throw sqle;
+                if (e instanceof IllegalArgumentException iae) throw iae;
+                throw new RuntimeException(e);
+            } finally {
+                conn.setAutoCommit(true);
+            }
         }
-        pay.bayar(tanggalBayar != null ? tanggalBayar : LocalDate.now());
-        pembayaranDAO.updateBayar(pay);
-        return pay;
+        return muatPembayaranLengkap(idPembayaran);
+    }
+
+    /**
+     * Mencatat satu kali input pembayaran beserta foto bukti transfer.
+     * Metode dipilih pada input pertama lalu terkunci:
+     *  - "Lunas": satu kali input sebesar tagihan penuh, otomatis Lunas.
+     *  - "50/50": dua termin (50% lalu sisanya), otomatis Lunas setelah termin ke-2.
+     *  - "Cicil": bebas berapa kali dan nominal bebas; Lunas hanya lewat {@link #tandaiLunas}.
+     */
+    public Pembayaran catatPembayaran(int idPembayaran, String metode, BigDecimal nominalInput,
+                                      LocalDate tanggalBayar, String catatan, byte[] bukti) throws SQLException {
+        if (bukti == null || bukti.length == 0) {
+            throw new IllegalArgumentException("Foto bukti transfer wajib diunggah.");
+        }
+        LocalDate tgl = tanggalBayar != null ? tanggalBayar : LocalDate.now();
+        String namaFile = null;
+
+        try (Connection conn = DatabaseConfig.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                Pembayaran pay = pembayaranDAO.findByIdForUpdate(conn, idPembayaran);
+                if (pay == null) {
+                    throw new IllegalArgumentException("Data pembayaran tidak ditemukan.");
+                }
+                if ("Lunas".equalsIgnoreCase(pay.getStatus())) {
+                    throw new IllegalArgumentException("Tagihan ini sudah lunas.");
+                }
+
+                int jumlahInput = pembayaranDAO.hitungDetail(conn, idPembayaran);
+                String metodeFinal = (jumlahInput == 0 || pay.getMetode() == null)
+                        ? normalisasiMetode(metode)
+                        : pay.getMetode();
+
+                BigDecimal nominal = hitungNominalInput(metodeFinal, pay.getNominal(),
+                        pay.getTotalTerbayar(), jumlahInput, nominalInput);
+
+                boolean lunas = "Lunas".equals(metodeFinal)
+                        || ("50/50".equals(metodeFinal) && jumlahInput == 1);
+                String statusBaru;
+                if (lunas) {
+                    statusBaru = "Lunas";
+                } else if (pay.getTanggalJatuhTempo() != null && LocalDate.now().isAfter(pay.getTanggalJatuhTempo())) {
+                    statusBaru = "Jatuh Tempo";
+                } else {
+                    statusBaru = "Sebagian";
+                }
+
+                namaFile = BuktiTransferStorage.simpan(bukti);
+
+                PembayaranDetail d = new PembayaranDetail();
+                d.setIdPembayaran(idPembayaran);
+                d.setTanggalBayar(tgl);
+                d.setNominal(nominal);
+                d.setBuktiPath(namaFile);
+                d.setCatatan(catatan);
+                pembayaranDAO.tambahDetail(conn, d);
+                pembayaranDAO.updateStatusPembayaran(conn, idPembayaran, metodeFinal, statusBaru, lunas ? tgl : null);
+
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                if (namaFile != null) BuktiTransferStorage.hapus(namaFile);
+                if (e instanceof SQLException sqle) throw sqle;
+                if (e instanceof IllegalArgumentException iae) throw iae;
+                if (e instanceof IOException) throw new RuntimeException("Gagal menyimpan foto bukti transfer.", e);
+                throw new RuntimeException(e);
+            } finally {
+                conn.setAutoCommit(true);
+            }
+        }
+        return muatPembayaranLengkap(idPembayaran);
+    }
+
+    /** Penandaan lunas manual oleh admin; hanya untuk metode Cicil dan setelah ada minimal satu pembayaran. */
+    public Pembayaran tandaiLunas(int idPembayaran, LocalDate tanggalLunas) throws SQLException {
+        LocalDate tgl = tanggalLunas != null ? tanggalLunas : LocalDate.now();
+        try (Connection conn = DatabaseConfig.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                Pembayaran pay = pembayaranDAO.findByIdForUpdate(conn, idPembayaran);
+                if (pay == null) {
+                    throw new IllegalArgumentException("Data pembayaran tidak ditemukan.");
+                }
+                if ("Lunas".equalsIgnoreCase(pay.getStatus())) {
+                    throw new IllegalArgumentException("Tagihan ini sudah lunas.");
+                }
+                if (!"Cicil".equals(pay.getMetode())) {
+                    throw new IllegalArgumentException("Penandaan lunas manual hanya untuk metode cicil.");
+                }
+                if (pembayaranDAO.hitungDetail(conn, idPembayaran) == 0) {
+                    throw new IllegalArgumentException("Belum ada pembayaran yang dicatat untuk tagihan ini.");
+                }
+                pembayaranDAO.updateStatusPembayaran(conn, idPembayaran, "Cicil", "Lunas", tgl);
+                conn.commit();
+            } catch (Exception e) {
+                conn.rollback();
+                if (e instanceof SQLException sqle) throw sqle;
+                if (e instanceof IllegalArgumentException iae) throw iae;
+                throw new RuntimeException(e);
+            } finally {
+                conn.setAutoCommit(true);
+            }
+        }
+        return muatPembayaranLengkap(idPembayaran);
+    }
+
+    private Pembayaran muatPembayaranLengkap(int idPembayaran) throws SQLException {
+        Pembayaran hasil = pembayaranDAO.findById(idPembayaran);
+        if (hasil != null) {
+            pembayaranDAO.isiRiwayat(Collections.singletonList(hasil));
+        }
+        return hasil;
+    }
+
+    static String normalisasiMetode(String metode) {
+        if (metode == null) throw new IllegalArgumentException("Metode pembayaran wajib dipilih.");
+        String m = metode.trim();
+        if (m.equalsIgnoreCase("Lunas")) return "Lunas";
+        if (m.equals("50/50")) return "50/50";
+        if (m.equalsIgnoreCase("Cicil")) return "Cicil";
+        throw new IllegalArgumentException("Metode pembayaran tidak dikenal: " + m);
+    }
+
+    /** Aturan nominal tiap metode. Murni (tanpa database) agar mudah diuji. */
+    static BigDecimal hitungNominalInput(String metode, BigDecimal tagihan, BigDecimal terbayar,
+                                         int jumlahInput, BigDecimal nominalInput) {
+        BigDecimal sudah = terbayar != null ? terbayar : BigDecimal.ZERO;
+        BigDecimal sisa = tagihan.subtract(sudah);
+        switch (metode) {
+            case "Lunas":
+                if (jumlahInput > 0) {
+                    throw new IllegalArgumentException("Metode lunas langsung hanya untuk satu kali input.");
+                }
+                return tagihan;
+            case "50/50":
+                if (jumlahInput == 0) {
+                    return tagihan.divide(BigDecimal.valueOf(2), 2, RoundingMode.HALF_UP);
+                }
+                if (jumlahInput == 1) {
+                    return sisa;
+                }
+                throw new IllegalArgumentException("Metode 50/50 sudah selesai (2 termin).");
+            case "Cicil":
+                if (nominalInput == null || nominalInput.signum() <= 0) {
+                    throw new IllegalArgumentException("Nominal cicilan harus lebih dari 0.");
+                }
+                if (sisa.signum() <= 0) {
+                    throw new IllegalArgumentException("Sisa tagihan sudah 0. Gunakan tombol Tandai Lunas.");
+                }
+                if (nominalInput.compareTo(sisa) > 0) {
+                    throw new IllegalArgumentException("Nominal melebihi sisa tagihan (Rp " + sisa.toPlainString() + ").");
+                }
+                return nominalInput.setScale(2, RoundingMode.HALF_UP);
+            default:
+                throw new IllegalArgumentException("Metode pembayaran tidak dikenal: " + metode);
+        }
     }
 
     private void validasiKamar(String nomor, String tipe, BigDecimal harga) {

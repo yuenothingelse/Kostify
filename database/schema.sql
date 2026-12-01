@@ -52,10 +52,26 @@ CREATE TABLE IF NOT EXISTS pembayaran (
     tanggal_jatuh_tempo DATE NOT NULL,
     tanggal_bayar DATE NULL,
     nominal DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
-    status ENUM('Lunas', 'Belum Lunas', 'Jatuh Tempo') NOT NULL DEFAULT 'Belum Lunas',
+    metode ENUM('Lunas', '50/50', 'Cicil') NULL, -- dipilih saat input pembayaran pertama
+    status ENUM('Lunas', 'Belum Lunas', 'Jatuh Tempo', 'Sebagian') NOT NULL DEFAULT 'Belum Lunas',
     CONSTRAINT fk_pembayaran_penghuni
         FOREIGN KEY (id_penghuni) REFERENCES penghuni(id_penghuni)
         ON DELETE SET NULL
+        ON UPDATE CASCADE
+);
+
+-- 5. Tabel Detail Pembayaran (satu baris = satu kali input pembayaran + foto bukti transfer)
+CREATE TABLE IF NOT EXISTS pembayaran_detail (
+    id_detail INT AUTO_INCREMENT PRIMARY KEY,
+    id_pembayaran INT NOT NULL,
+    tanggal_bayar DATE NOT NULL,
+    nominal DECIMAL(12, 2) NOT NULL,
+    bukti_path VARCHAR(255) NULL, -- nama file di folder uploads/bukti
+    catatan VARCHAR(255) NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_detail_pembayaran
+        FOREIGN KEY (id_pembayaran) REFERENCES pembayaran(id_pembayaran)
+        ON DELETE CASCADE
         ON UPDATE CASCADE
 );
 

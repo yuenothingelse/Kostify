@@ -208,11 +208,11 @@
         <div class="content-pad">
           <div class="finance-strip compact">
             <div class="finance-box">
-              <span class="finance-caption">Total Lunas</span>
+              <span class="finance-caption">Total Diterima</span>
               <strong id="payTotalLunas" class="finance-amount success">Rp 0</strong>
             </div>
             <div class="finance-box">
-              <span class="finance-caption">Belum / Jatuh Tempo</span>
+              <span class="finance-caption">Sisa Tagihan</span>
               <strong id="payTotalBelum" class="finance-amount warn">Rp 0</strong>
             </div>
           </div>
@@ -221,6 +221,7 @@
           <div class="filter-pills" id="filterPembayaranPills">
             <button type="button" class="pill active" data-status="Semua">Semua</button>
             <button type="button" class="pill" data-status="Belum Lunas">Belum Lunas</button>
+            <button type="button" class="pill" data-status="Sebagian">Sebagian</button>
             <button type="button" class="pill" data-status="Jatuh Tempo">Jatuh Tempo</button>
             <button type="button" class="pill" data-status="Lunas">Lunas</button>
           </div>
@@ -326,6 +327,52 @@
             <div class="modal-actions">
               <button type="button" class="btn-secondary" data-close="modalPenghuni">Batal</button>
               <button type="submit" class="btn-primary">Simpan</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div id="modalBayar" class="modal-backdrop hidden">
+        <div class="modal-sheet">
+          <div class="modal-head">
+            <h3 id="modalBayarTitle">Input Pembayaran</h3>
+            <button type="button" class="close-btn" data-close="modalBayar">&times;</button>
+          </div>
+          <div id="bayarInfo" class="pay-info"></div>
+          <form id="formBayar">
+            <input type="hidden" id="bayarId" />
+            <div class="form-group">
+              <label for="bayarMetode">Metode Pembayaran</label>
+              <select id="bayarMetode">
+                <option value="Lunas">Lunas Langsung</option>
+                <option value="50/50">50/50 (2 termin)</option>
+                <option value="Cicil">Cicil (bebas)</option>
+              </select>
+              <div id="bayarMetodeHint" class="field-hint"></div>
+            </div>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="bayarNominal">Nominal (Rp)</label>
+                <input id="bayarNominal" type="number" min="1" step="1" required />
+              </div>
+              <div class="form-group">
+                <label for="bayarTanggal">Tanggal Bayar</label>
+                <input id="bayarTanggal" type="date" required />
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="bayarCatatan">Catatan (opsional)</label>
+              <input id="bayarCatatan" type="text" maxlength="200" placeholder="Contoh: transfer BCA" />
+            </div>
+            <div class="form-group">
+              <label for="bayarBukti">Foto Bukti Transfer</label>
+              <input id="bayarBukti" type="file" accept="image/jpeg,image/png" required />
+              <div class="field-hint">Format JPG/PNG, maksimal 5 MB. Wajib untuk setiap input pembayaran.</div>
+              <img id="bayarPreview" class="bukti-preview hidden" alt="Pratinjau bukti transfer" />
+            </div>
+            <div class="modal-actions">
+              <button type="button" class="btn-secondary" data-close="modalBayar">Batal</button>
+              <button type="submit" id="btnSimpanBayar" class="btn-primary">Simpan Pembayaran</button>
             </div>
           </form>
         </div>

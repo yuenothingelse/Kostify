@@ -2,6 +2,7 @@ package com.kostify.bridge;
 
 import com.kostify.model.Kamar;
 import com.kostify.model.Pembayaran;
+import com.kostify.model.PembayaranDetail;
 import com.kostify.model.Penghuni;
 import com.kostify.model.Pengelola;
 import com.kostify.service.KostService;
@@ -178,6 +179,31 @@ public class FrontendBridge {
         }
     }
 
+    /** Mencatat satu kali input pembayaran (termin/cicilan) beserta foto bukti (byte mentah JPG/PNG). */
+    public String catatPembayaran(int idPembayaran, String metode, String nominalStr,
+                                  String tanggalBayarStr, String catatan, byte[] bukti) {
+        try {
+            BigDecimal nominal = (nominalStr == null || nominalStr.isBlank()) ? null : parseBigDecimal(nominalStr);
+            LocalDate tgl = (tanggalBayarStr == null || tanggalBayarStr.isBlank())
+                    ? LocalDate.now() : parseDate(tanggalBayarStr);
+            Pembayaran pay = kostService.catatPembayaran(idPembayaran, metode, nominal, tgl, catatan, bukti);
+            return okJson(pembayaranToJson(pay));
+        } catch (Exception e) {
+            return errJson(e.getMessage());
+        }
+    }
+
+    /** Penandaan lunas manual (khusus metode cicil). */
+    public String tandaiLunas(int idPembayaran, String tanggalStr) {
+        try {
+            LocalDate tgl = (tanggalStr == null || tanggalStr.isBlank()) ? LocalDate.now() : parseDate(tanggalStr);
+            Pembayaran pay = kostService.tandaiLunas(idPembayaran, tgl);
+            return okJson(pembayaranToJson(pay));
+        } catch (Exception e) {
+            return errJson(e.getMessage());
+        }
+    }
+
     // --- HELPER SERIALISASI & PARSING ---
     private BigDecimal parseBigDecimal(String raw) {
         if (raw == null || raw.isBlank()) throw new IllegalArgumentException("Nominal harga wajib diisi.");
@@ -272,8 +298,32 @@ public class FrontendBridge {
                 + "\"tanggalJatuhTempo\":" + esc(p.getTanggalJatuhTempo() != null ? p.getTanggalJatuhTempo().toString() : null) + ","
                 + "\"tanggalBayar\":" + esc(p.getTanggalBayar() != null ? p.getTanggalBayar().toString() : null) + ","
                 + "\"nominal\":" + (p.getNominal() != null ? p.getNominal().toPlainString() : "0") + ","
+                + "\"metode\":" + esc(p.getMetode()) + ","
+                + "\"totalTerbayar\":" + p.getTotalTerbayar().toPlainString() + ","
+                + "\"sisa\":" + p.getSisa().toPlainString() + ","
+                + "\"riwayat\":" + detailListToJson(p.getRiwayat()) + ","
                 + "\"status\":" + esc(p.getStatus())
                 + "}";
+    }
+
+    private String detailToJson(PembayaranDetail d) {
+        return "{"
+                + "\"idDetail\":" + d.getIdDetail() + ","
+                + "\"tanggalBayar\":" + esc(d.getTanggalBayar() != null ? d.getTanggalBayar().toString() : null) + ","
+                + "\"nominal\":" + (d.getNominal() != null ? d.getNominal().toPlainString() : "0") + ","
+                + "\"buktiPath\":" + esc(d.getBuktiPath()) + ","
+                + "\"catatan\":" + esc(d.getCatatan())
+                + "}";
+    }
+
+    private String detailListToJson(List<PembayaranDetail> list) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(",");
+            sb.append(detailToJson(list.get(i)));
+        }
+        sb.append("]");
+        return sb.toString();
     }
 
     private String pembayaranListToJson(List<Pembayaran> list) {

@@ -21,14 +21,14 @@ function showToast(msg) {
   window.__toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
 }
 
-function requestApi(endpoint, params = {}) {
+function requestApi(endpoint, params = {}, method = "GET") {
   const qs = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== null) qs.set(k, String(v));
   });
   const url = `/api/${endpoint}${qs.toString() ? "?" + qs.toString() : ""}`;
   const xhr = new XMLHttpRequest();
-  xhr.open("GET", url, false);
+  xhr.open(method, url, false);
   xhr.send(null);
   if (xhr.status < 200 || xhr.status >= 300) {
     throw new Error(`HTTP ${xhr.status} saat mengakses ${endpoint}`);
@@ -37,6 +37,28 @@ function requestApi(endpoint, params = {}) {
   if (!parsed.ok) {
     throw new Error(parsed.error || "Operasi gagal.");
   }
+  return parsed.data;
+}
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+async function kirimPembayaran(params, file) {
+  const qs = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null) qs.set(k, String(v));
+  });
+  const res = await fetch(`/api/pembayaran/catat?${qs.toString()}`, {
+    method: "POST",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} saat mengirim pembayaran`);
+  const parsed = await res.json();
+  if (!parsed.ok) throw new Error(parsed.error || "Operasi gagal.");
   return parsed.data;
 }
 
@@ -76,6 +98,8 @@ function callBridge(method, ...args) {
       return requestApi("pembayaran/list", { status: args[0], keyword: args[1] });
     case "bayarTagihan":
       return requestApi("pembayaran/bayar", { id: args[0], tanggalBayar: args[1] });
+    case "tandaiLunas":
+      return requestApi("pembayaran/lunas", { id: args[0], tanggalBayar: args[1] }, "POST");
     default:
       throw new Error("Metode tidak dikenal: " + method);
   }
@@ -310,20 +334,30 @@ function hapusPenghuni(id) {
   }
 }
 
+const METODE_LABEL = { "Lunas": "Lunas Langsung", "50/50": "50/50", "Cicil": "Cicil" };
+
+function badgeClassPembayaran(status) {
+  if (status === "Lunas") return "lunas";
+  if (status === "Jatuh Tempo") return "jatuh-tempo";
+  if (status === "Sebagian") return "sebagian";
+  return "belum-lunas";
+}
+
 function loadPembayaran() {
   try {
     const q = document.getElementById("searchPembayaran").value || "";
     const list = callBridge("getDaftarPembayaran", state.pembayaranFilter, q);
     state.pembayaranCache = list;
 
-    let lunas = 0;
-    let belum = 0;
+    // Total Diterima = uang yang benar-benar masuk; Sisa Tagihan = kekurangan pada tagihan yang belum lunas
+    let diterima = 0;
+    let sisaTagihan = 0;
     for (const item of list) {
-      if (item.status === "Lunas") lunas += Number(item.nominal || 0);
-      else belum += Number(item.nominal || 0);
+      diterima += Number(item.totalTerbayar || 0);
+      if (item.status !== "Lunas") sisaTagihan += Number(item.sisa || 0);
     }
-    document.getElementById("payTotalLunas").textContent = formatRupiah(lunas);
-    document.getElementById("payTotalBelum").textContent = formatRupiah(belum);
+    document.getElementById("payTotalLunas").textContent = formatRupiah(diterima);
+    document.getElementById("payTotalBelum").textContent = formatRupiah(sisaTagihan);
 
     const container = document.getElementById("pembayaranListContainer");
     if (!list.length) {
@@ -332,25 +366,56 @@ function loadPembayaran() {
     }
 
     container.innerHTML = list.map((pay) => {
-      const cls = pay.status === "Lunas"
-        ? "lunas"
-        : pay.status === "Jatuh Tempo" ? "jatuh-tempo" : "belum-lunas";
+      const riwayat = pay.riwayat || [];
+      const persen = Number(pay.nominal) > 0
+        ? Math.min(100, Math.round((Number(pay.totalTerbayar) / Number(pay.nominal)) * 100))
+        : 0;
+
+      const metodeTag = pay.metode
+        ? `<span class="metode-tag">${escapeHtml(METODE_LABEL[pay.metode] || pay.metode)}</span>`
+        : "";
+
+      const riwayatHtml = riwayat.length
+        ? `<div class="riwayat-list">${riwayat.map((d, i) => `
+            <div class="riwayat-item">
+              <div>
+                <strong>#${i + 1} &bull; ${escapeHtml(d.tanggalBayar || "-")} &bull; ${formatRupiah(d.nominal)}</strong>
+                ${d.catatan ? `<small>${escapeHtml(d.catatan)}</small>` : ""}
+              </div>
+              ${d.buktiPath
+                ? `<a href="/bukti/${encodeURIComponent(d.buktiPath)}" target="_blank" rel="noopener">
+                     <img class="bukti-thumb" src="/bukti/${encodeURIComponent(d.buktiPath)}" alt="Bukti transfer" />
+                   </a>`
+                : `<span class="bukti-kosong">Tanpa bukti</span>`}
+            </div>`).join("")}</div>`
+        : "";
+
+      let aksi = "";
+      if (pay.status !== "Lunas") {
+        let labelBayar = "Input Pembayaran";
+        if (pay.metode === "50/50") labelBayar = `Bayar Termin ${riwayat.length + 1}/2`;
+        else if (pay.metode === "Cicil") labelBayar = "Tambah Cicilan";
+        aksi += `<button type="button" class="btn-primary btn-sm" onclick="openBayarModal(${pay.idPembayaran})">${labelBayar}</button>`;
+        if (pay.metode === "Cicil" && riwayat.length > 0) {
+          aksi += `<button type="button" class="btn-secondary btn-sm" onclick="tandaiLunas(${pay.idPembayaran})">Tandai Lunas</button>`;
+        }
+      }
+
       return `
         <div class="data-card">
           <div class="data-card-top">
             <div>
-              <strong>${pay.penghuni} &bull; Kamar ${pay.noKamar}</strong>
-              <div class="data-card-meta">${pay.kodePembayaran} &bull; Periode: <b>${pay.periode}</b></div>
-              <div class="data-card-meta">Nominal: <b>${formatRupiah(pay.nominal)}</b> &bull; Tempo: ${pay.tanggalJatuhTempo || "-"}</div>
-              ${pay.tanggalBayar ? `<div class="data-card-meta">Dibayar: ${pay.tanggalBayar}</div>` : ""}
+              <strong>${escapeHtml(pay.penghuni)} &bull; Kamar ${escapeHtml(pay.noKamar)}</strong>
+              <div class="data-card-meta">${escapeHtml(pay.kodePembayaran)} &bull; Periode: <b>${escapeHtml(pay.periode)}</b>${metodeTag}</div>
+              <div class="data-card-meta">Tagihan: <b>${formatRupiah(pay.nominal)}</b> &bull; Tempo: ${escapeHtml(pay.tanggalJatuhTempo || "-")}</div>
+              <div class="data-card-meta">Terbayar: <b>${formatRupiah(pay.totalTerbayar)}</b> &bull; Sisa: <b>${formatRupiah(pay.sisa)}</b></div>
+              ${pay.tanggalBayar ? `<div class="data-card-meta">Dibayar: ${escapeHtml(pay.tanggalBayar)}</div>` : ""}
             </div>
-            <span class="badge ${cls}">${pay.status}</span>
+            <span class="badge ${badgeClassPembayaran(pay.status)}">${escapeHtml(pay.status)}</span>
           </div>
-          ${pay.status !== "Lunas"
-            ? `<div class="data-card-actions">
-                 <button type="button" class="btn-primary btn-sm" onclick="bayarTagihan(${pay.idPembayaran})">Bayar Sekarang</button>
-               </div>`
-            : ""}
+          <div class="progress"><div class="progress-bar" style="width:${persen}%"></div></div>
+          ${riwayatHtml}
+          ${aksi ? `<div class="data-card-actions">${aksi}</div>` : ""}
         </div>
       `;
     }).join("");
@@ -369,6 +434,133 @@ function bayarTagihan(id) {
     showToast(err.message);
   }
 }
+
+// ---- Input pembayaran (metode + foto bukti) ----
+function getPembayaranById(id) {
+  return state.pembayaranCache.find((item) => item.idPembayaran === id);
+}
+
+function hitungNominalBayar(pay, metode) {
+  const sisa = Number(pay.sisa || 0);
+  const jumlahInput = (pay.riwayat || []).length;
+  if (metode === "Lunas") return { nilai: Number(pay.nominal), editable: false };
+  if (metode === "50/50") {
+    const nilai = jumlahInput === 0 ? Math.round((Number(pay.nominal) / 2) * 100) / 100 : sisa;
+    return { nilai, editable: false };
+  }
+  return { nilai: "", editable: true, maks: sisa };
+}
+
+function perbaruiFormBayar() {
+  const pay = getPembayaranById(Number(document.getElementById("bayarId").value));
+  if (!pay) return;
+  const metode = document.getElementById("bayarMetode").value;
+  const nominalEl = document.getElementById("bayarNominal");
+  const hint = document.getElementById("bayarMetodeHint");
+  const hasil = hitungNominalBayar(pay, metode);
+
+  nominalEl.readOnly = !hasil.editable;
+  nominalEl.value = hasil.nilai;
+  if (hasil.editable) {
+    nominalEl.max = hasil.maks;
+    nominalEl.placeholder = `Maks. ${formatRupiah(hasil.maks)}`;
+  } else {
+    nominalEl.removeAttribute("max");
+    nominalEl.placeholder = "";
+  }
+
+  const jumlahInput = (pay.riwayat || []).length;
+  if (metode === "Lunas") {
+    hint.textContent = "Dibayar penuh sekaligus (1 kali input). Tagihan otomatis Lunas.";
+  } else if (metode === "50/50") {
+    hint.textContent = jumlahInput === 0
+      ? "Termin 1 dari 2: 50% tagihan. Termin 2 menyusul dan otomatis Lunas."
+      : "Termin 2 dari 2: sisa tagihan. Setelah disimpan tagihan otomatis Lunas.";
+  } else {
+    hint.textContent = "Cicilan bebas berapa kali dan berapa nominal. Lunas ditandai manual oleh admin.";
+  }
+}
+
+function openBayarModal(id) {
+  const pay = getPembayaranById(id);
+  if (!pay) return;
+  const riwayat = pay.riwayat || [];
+
+  document.getElementById("modalBayarTitle").textContent = `Input Pembayaran — ${pay.penghuni}`;
+  document.getElementById("bayarId").value = pay.idPembayaran;
+  document.getElementById("bayarInfo").innerHTML =
+    `<b>${escapeHtml(pay.kodePembayaran)}</b> &bull; Kamar ${escapeHtml(pay.noKamar)} &bull; ${escapeHtml(pay.periode)}<br>` +
+    `Tagihan ${formatRupiah(pay.nominal)} &bull; Terbayar ${formatRupiah(pay.totalTerbayar)} &bull; Sisa <b>${formatRupiah(pay.sisa)}</b>`;
+
+  const metodeEl = document.getElementById("bayarMetode");
+  if (riwayat.length > 0 && pay.metode) {
+    metodeEl.value = pay.metode;
+    metodeEl.disabled = true; // metode terkunci setelah input pertama
+  } else {
+    metodeEl.value = "Lunas";
+    metodeEl.disabled = false;
+  }
+
+  document.getElementById("bayarTanggal").value = new Date().toISOString().slice(0, 10);
+  document.getElementById("bayarCatatan").value = "";
+  document.getElementById("bayarBukti").value = "";
+  document.getElementById("bayarPreview").classList.add("hidden");
+  perbaruiFormBayar();
+  document.getElementById("modalBayar").classList.remove("hidden");
+}
+
+function tandaiLunas(id) {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    callBridge("tandaiLunas", id, today);
+    showToast("Tagihan cicil ditandai Lunas.");
+    loadPembayaran();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("bayarMetode").addEventListener("change", perbaruiFormBayar);
+
+  document.getElementById("bayarBukti").addEventListener("change", (e) => {
+    const preview = document.getElementById("bayarPreview");
+    const file = e.target.files[0];
+    if (!file) { preview.classList.add("hidden"); return; }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast("Ukuran foto maksimal 5 MB.");
+      e.target.value = "";
+      preview.classList.add("hidden");
+      return;
+    }
+    preview.src = URL.createObjectURL(file);
+    preview.classList.remove("hidden");
+  });
+
+  document.getElementById("formBayar").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById("btnSimpanBayar");
+    const file = document.getElementById("bayarBukti").files[0];
+    if (!file) { showToast("Foto bukti transfer wajib diunggah."); return; }
+    btn.disabled = true;
+    try {
+      await kirimPembayaran({
+        id: document.getElementById("bayarId").value,
+        metode: document.getElementById("bayarMetode").value,
+        nominal: document.getElementById("bayarNominal").value,
+        tanggalBayar: document.getElementById("bayarTanggal").value,
+        catatan: document.getElementById("bayarCatatan").value
+      }, file);
+      document.getElementById("modalBayar").classList.add("hidden");
+      showToast("Pembayaran berhasil dicatat.");
+      loadPembayaran();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+});
 
 document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btnMulai").addEventListener("click", () => navigateTo("login"));

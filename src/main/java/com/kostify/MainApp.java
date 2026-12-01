@@ -1,6 +1,8 @@
 package com.kostify;
 
 import com.kostify.bridge.FrontendBridge;
+import com.kostify.config.DatabaseMigration;
+import com.kostify.service.BuktiTransferStorage;
 import com.kostify.service.KostService;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -20,6 +22,8 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -39,6 +43,7 @@ public class MainApp extends Application {
             }
         });
 
+        httpServer.createContext("/bukti/", exchange -> handleBukti(exchange));
         httpServer.createContext("/", exchange -> handleStatic(exchange));
         httpServer.start();
         return httpServer;
@@ -67,6 +72,27 @@ public class MainApp extends Application {
             try (OutputStream os = exchange.getResponseBody()) {
                 os.write(bytes);
             }
+        }
+    }
+
+    /** Menyajikan foto bukti transfer dari folder uploads/bukti. */
+    private void handleBukti(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getPath();
+        String nama = path.length() > "/bukti/".length() ? path.substring("/bukti/".length()) : "";
+        Path file = BuktiTransferStorage.cari(nama);
+        if (file == null) {
+            byte[] notFound = "Not Found".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(404, notFound.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(notFound);
+            }
+            return;
+        }
+        byte[] bytes = Files.readAllBytes(file);
+        exchange.getResponseHeaders().set("Content-Type", BuktiTransferStorage.contentType(nama));
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
         }
     }
 
@@ -118,6 +144,32 @@ public class MainApp extends Application {
                     Integer.parseInt(q.getOrDefault("id", "0")),
                     q.getOrDefault("tanggalBayar", "")
             );
+            case "pembayaran/catat" -> {
+                if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                    resp = "{\"ok\":false,\"error\":\"Gunakan metode POST untuk mengirim bukti transfer.\"}";
+                } else {
+                    // Isi body = byte mentah foto (JPG/PNG); data lain lewat query string.
+                    byte[] bukti = exchange.getRequestBody().readNBytes(BuktiTransferStorage.MAX_BYTES + 1);
+                    resp = bridge.catatPembayaran(
+                            Integer.parseInt(q.getOrDefault("id", "0")),
+                            q.getOrDefault("metode", ""),
+                            q.getOrDefault("nominal", ""),
+                            q.getOrDefault("tanggalBayar", ""),
+                            q.getOrDefault("catatan", ""),
+                            bukti
+                    );
+                }
+            }
+            case "pembayaran/lunas" -> {
+                if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                    resp = "{\"ok\":false,\"error\":\"Gunakan metode POST untuk menandai lunas.\"}";
+                } else {
+                    resp = bridge.tandaiLunas(
+                            Integer.parseInt(q.getOrDefault("id", "0")),
+                            q.getOrDefault("tanggalBayar", "")
+                    );
+                }
+            }
             default -> resp = "{\"ok\":false,\"error\":\"Endpoint tidak dikenal: " + escapeJson(action) + "\"}";
         }
 
@@ -160,6 +212,7 @@ public class MainApp extends Application {
 
     @Override
     public void start(Stage primaryStage) throws Exception {
+        DatabaseMigration.jalankan();
         KostService kostService = new KostService();
         FrontendBridge bridge = new FrontendBridge(kostService);
         this.server = startEmbeddedServer(bridge);
