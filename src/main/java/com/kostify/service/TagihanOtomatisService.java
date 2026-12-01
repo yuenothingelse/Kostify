@@ -20,6 +20,10 @@ import java.util.UUID;
 
 public class TagihanOtomatisService {
 
+    private static final Locale LOCALE_ID = Locale.forLanguageTag("id-ID");
+    private static final DateTimeFormatter PERIODE_FORMATTER = DateTimeFormatter.ofPattern("MMMM yyyy", LOCALE_ID);
+    private static final DateTimeFormatter KODE_BULAN_FORMATTER = DateTimeFormatter.ofPattern("yyyyMM");
+
     private final PenghuniDAO penghuniDAO;
     private final KamarDAO kamarDAO;
     private final PembayaranDAO pembayaranDAO;
@@ -31,8 +35,7 @@ public class TagihanOtomatisService {
     }
 
     public static String formatPeriodeBulanan(LocalDate tanggal) {
-        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("MMMM yyyy", new Locale("id", "ID"));
-        return tanggal.format(fmt);
+        return tanggal.format(PERIODE_FORMATTER);
     }
 
     public static LocalDate hitungJatuhTempo(LocalDate tanggalReferensi) {
@@ -42,7 +45,19 @@ public class TagihanOtomatisService {
     }
 
     public void buatTagihanUntukPenghuni(Connection conn, Penghuni penghuni, LocalDate tanggalAcuan) throws SQLException {
-        if (penghuni == null || !"Aktif".equalsIgnoreCase(penghuni.getStatusAktif())) return;
+        if (penghuni == null || tanggalAcuan == null) {
+            return;
+        }
+        if (!"Aktif".equalsIgnoreCase(penghuni.getStatusAktif())) {
+            return;
+        }
+
+        // Cegah pembuatan tagihan sebelum bulan tanggal masuk penghuni
+        // Sesuaikan getTanggalMasuk() jika nama method di model Penghuni berbeda (mis. getTglMasuk())
+        LocalDate tanggalMasuk = penghuni.getTanggalMasuk();
+        if (tanggalMasuk != null && YearMonth.from(tanggalAcuan).isBefore(YearMonth.from(tanggalMasuk))) {
+            return;
+        }
 
         String periode = formatPeriodeBulanan(tanggalAcuan);
         if (pembayaranDAO.existsTagihan(conn, penghuni.getIdPenghuni(), periode)) {
@@ -50,20 +65,27 @@ public class TagihanOtomatisService {
         }
 
         BigDecimal nominal = BigDecimal.ZERO;
-        String noKamar = penghuni.getNoKamar() != null ? penghuni.getNoKamar() : "-";
+        String noKamar = (penghuni.getNoKamar() != null && !penghuni.getNoKamar().isBlank())
+                ? penghuni.getNoKamar()
+                : "-";
+
         if (penghuni.getIdKamar() != null) {
             Kamar kamar = kamarDAO.findById(penghuni.getIdKamar());
             if (kamar != null) {
-                nominal = kamar.getHarga();
-                noKamar = kamar.getNomor();
+                if (kamar.getHarga() != null) {
+                    nominal = kamar.getHarga();
+                }
+                if (kamar.getNomor() != null && !kamar.getNomor().isBlank()) {
+                    noKamar = kamar.getNomor();
+                }
             }
         }
 
         LocalDate jatuhTempo = hitungJatuhTempo(tanggalAcuan);
-        String statusAwal = LocalDate.now().isAfter(jatuhTempo) ? "Jatuh Tempo" : "Belum Lunas";
+        String statusAwal = tanggalAcuan.isAfter(jatuhTempo) ? "Jatuh Tempo" : "Belum Lunas";
 
         Pembayaran tagihan = new Pembayaran();
-        tagihan.setKodePembayaran("INV-" + tanggalAcuan.format(DateTimeFormatter.ofPattern("yyyyMM"))
+        tagihan.setKodePembayaran("INV-" + tanggalAcuan.format(KODE_BULAN_FORMATTER)
                 + "-" + UUID.randomUUID().toString().substring(0, 6).toUpperCase());
         tagihan.setIdPenghuni(penghuni.getIdPenghuni());
         tagihan.setPenghuni(penghuni.getNama());
